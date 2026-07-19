@@ -85,6 +85,43 @@ end
 
 and nothing breaks when clankbox is absent.
 
+## Middleware
+
+`register_tool` only lets you wrap tools you own. `use` wraps every call, no
+matter who registered it, which is what a host plugin needs in order to
+mediate another plugin's tools or clankbox's own built-ins.
+
+```lua
+require("clankbox").use(function(ctx, respond, next)
+  if ctx.name == "exec_lua" then
+    respond({ content = { { type = "text", text = "denied by policy" } }, isError = true })
+  else
+    next()
+  end
+end)
+```
+
+A middleware is handed the call context and two continuations, and owes
+exactly one of them:
+
+- `next()` continues to the next middleware, and finally the handler.
+- `respond(ret)` answers now; the handler never runs. Same return shape as a
+  tool handler, so either text or a full MCP result table.
+
+`ctx` is `{ name, args, def }`. Rewriting `ctx.args` in place is honoured:
+the handler sees the rewritten table, so a middleware can redact or clamp
+arguments rather than only allowing or refusing.
+
+Answering late is fine. `respond` may be called long after the middleware
+returns, which is what makes an interactive permission prompt possible: hold
+the continuation, ask the user, then allow or refuse. This works for async
+tools too, and a refusal short-circuits before the tool ever starts.
+
+A throw becomes the tool's error result, not a protocol error, so a broken
+middleware fails the call it was inspecting instead of the session.
+
+Chain order is registration order, first registered outermost.
+
 ## Built-in tools
 
 Opt in via `setup()` (optional; a server carrying only plugin-registered

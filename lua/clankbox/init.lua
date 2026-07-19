@@ -30,6 +30,37 @@ local SERVER_INFO = {
 ---@type table<string, ClankboxTool>
 local tools = {}
 
+---@class ClankboxCallCtx
+---@field name string the tool being called
+---@field args table the decoded arguments; a middleware may rewrite these in place
+---@field def ClankboxTool the registered def
+
+---@alias ClankboxMiddleware fun(ctx: ClankboxCallCtx, respond: fun(ret: string|table), next: fun())
+
+---@type ClankboxMiddleware[]
+local middleware = {}
+
+--- Insert a wrapper around every tools/call, whoever registered the tool.
+--- This is the seam for mediating tools you do not own: a host plugin can
+--- gate, audit, or rewrite calls to another plugin's tools (or to clankbox's
+--- own built-ins) without the tool author opting in.
+---
+--- The middleware is handed the call context and two continuations, and owes
+--- exactly one of them:
+---   next()        — continue to the next middleware, and finally the handler.
+---   respond(ret)  — answer now; the handler never runs. Same return shape as
+---                   a tool handler (text, or a full MCP result table).
+--- Answering late is fine — respond may be called after the middleware
+--- returns, which is what makes an interactive permission prompt possible.
+--- A throw becomes the tool's error result, exactly like a handler throw.
+---
+--- Chain order is registration order, first registered outermost.
+---@param fn ClankboxMiddleware
+function M.use(fn)
+  assert(type(fn) == "function", "middleware must be a function")
+  middleware[#middleware + 1] = fn
+end
+
 --- Register a tool. A sync handler receives the decoded `arguments` table and
 --- returns either a plain string (wrapped as text content) or a complete MCP
 --- result table ({ content = {...}, isError = bool, structuredContent = ... }).
@@ -50,6 +81,7 @@ end
 -- clean slate
 function M._reset()
   tools = {}
+  middleware = {}
   M._reset_queues()
 end
 
@@ -154,20 +186,61 @@ methods["tools/call"] = function(params, deliver)
     deliver(nil, { code = -32602, message = "Unknown tool: " .. tostring(params.name) })
     return
   end
-  if def.async then
-    -- The handler owes exactly one respond(ret), now or later. A throw before
-    -- responding becomes the tool error; a throw after responding is dropped
-    -- by handle()'s settle-once guard.
-    local ok, err = pcall(def.handler, params.arguments or {}, function(ret)
-      deliver(to_tool_result(true, ret))
-    end)
-    if not ok then
-      deliver(to_tool_result(false, err))
+  -- One settle for the whole chain: middleware and handler race to answer
+  -- (a denial short-circuits, a throw anywhere fails the call), and only the
+  -- first one through counts. A throw after the call has settled is dropped,
+  -- matching handle()'s own guard.
+  local settled = false
+  local function respond(ret)
+    if settled then
+      return
     end
-    return
+    settled = true
+    deliver(to_tool_result(true, ret))
   end
-  local ok, ret = pcall(def.handler, params.arguments or {})
-  deliver(to_tool_result(ok, ret))
+  local function fail(err)
+    if settled then
+      return
+    end
+    settled = true
+    deliver(to_tool_result(false, err))
+  end
+
+  --- @type ClankboxCallCtx
+  local ctx = { name = params.name, args = params.arguments or {}, def = def }
+
+  -- Innermost link: the tool itself. Reads ctx.args rather than the original
+  -- params so a middleware's rewrite actually reaches the handler.
+  local function invoke()
+    if def.async then
+      -- The handler owes exactly one respond(ret), now or later. A throw
+      -- before responding becomes the tool error.
+      local ok, err = pcall(def.handler, ctx.args, respond)
+      if not ok then
+        fail(err)
+      end
+      return
+    end
+    local ok, ret = pcall(def.handler, ctx.args)
+    if ok then
+      respond(ret)
+    else
+      fail(ret)
+    end
+  end
+
+  -- Wrap outward, so middleware[1] ends up outermost.
+  local continue = invoke
+  for i = #middleware, 1, -1 do
+    local mw, downstream = middleware[i], continue
+    continue = function()
+      local ok, err = pcall(mw, ctx, respond, downstream)
+      if not ok then
+        fail(err)
+      end
+    end
+  end
+  continue()
 end
 
 --- Handle one decoded JSON-RPC request from the shim.
