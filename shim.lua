@@ -2,8 +2,14 @@
 --
 -- The MCP client launches this as its server subprocess. It connects to the
 -- *parent* nvim over $NVIM (inherited by any process spawned from that nvim's
--- :terminal) and relays each JSON-RPC frame to clankbox.handle() running there.
--- It deliberately contains NO protocol logic and NO tool definitions.
+-- :terminal) and relays each JSON-RPC frame to clankbox.shim_handle() running
+-- there. It deliberately contains NO protocol logic and NO tool definitions.
+--
+-- Async tools mean a response may become ready long after its request frame:
+-- the parent cannot initiate rpc toward a server-accepted channel, so the
+-- parent queues late responses per shim and this loop POLLS shim_poll while
+-- any call is pending. stdin is read via a uv pipe and the loop pumps with
+-- vim.wait, so requests keep flowing while async calls are open.
 --
 -- Spec invariants (modelcontextprotocol.io 2025-06-18):
 --  * stdio frames are newline-delimited, UTF-8, no embedded newlines.
@@ -25,51 +31,104 @@ if not ok or not chan or chan == 0 then
   os.exit(1)
 end
 
--- Blocking read loop. The MCP stdio model is one client, request->response, so
--- a synchronous loop is sufficient and correct. nvim -l keeps the process alive
--- until io.read returns nil (client closed our stdin), which is the spec's
--- shutdown signal.
-while true do
-  local line = io.read("l")
-  if line == nil then
-    break -- stdin closed: graceful shutdown
-  end
-  if line ~= "" then
-    -- Do the decode in the parent nvim instead of here, so empty-table/JSON
-    -- edge cases are handled in exactly one place. We pass the raw line and
-    -- get back a raw response line (or empty string for notifications).
-    local res_ok, response = pcall(
-      vim.rpcrequest,
-      chan,
-      "nvim_exec_lua",
-      [[
-        local raw = ...
-        local decoded = vim.json.decode(raw)
-        local out = require("clankbox").handle(decoded)
-        if out == nil then return "" end
-        return vim.json.encode(out)
-      ]],
-      { line }
-    )
+-- Identifies this shim's response queue in the parent; unique per process so
+-- several agents' shims never share state.
+local sid = ("shim-%d-%d"):format(vim.uv.os_getpid(), vim.uv.hrtime())
 
-    if not res_ok then
-      -- The RPC itself failed (parent gone, lua error escaped). Emit a generic
-      -- JSON-RPC error so the client isn't left hanging on a pending id.
-      log("rpcrequest failed: " .. tostring(response))
-      local id = nil
-      local pok, parsed = pcall(vim.json.decode, line)
-      if pok and type(parsed) == "table" then
-        id = parsed.id
-      end
-      io.write(vim.json.encode({
-        jsonrpc = "2.0",
-        id = id,
-        error = { code = -32603, message = "clankbox bridge error: " .. tostring(response) },
-      }) .. "\n")
-      io.flush()
-    elseif response ~= "" then
-      io.write(response .. "\n")
-      io.flush()
+-- Non-blocking stdin: chunks may split mid-line, reassemble on newlines.
+local queue, eof, partial = {}, false, ""
+local stdin = vim.uv.new_pipe()
+stdin:open(0)
+stdin:read_start(function(err, chunk)
+  if err or chunk == nil then
+    eof = true
+    return
+  end
+  partial = partial .. chunk
+  while true do
+    local nl = partial:find("\n", 1, true)
+    if not nl then
+      break
+    end
+    local line = partial:sub(1, nl - 1)
+    partial = partial:sub(nl + 1)
+    if line ~= "" then
+      queue[#queue + 1] = line
     end
   end
+end)
+
+local function write_frames(frames)
+  for _, line in ipairs(frames) do
+    io.write(line .. "\n")
+  end
+  if #frames > 0 then
+    io.flush()
+  end
 end
+
+-- The RPC itself failed (parent gone, lua error escaped). Emit a generic
+-- JSON-RPC error so the client isn't left hanging on a pending id.
+local function bridge_error(raw, err)
+  log("rpcrequest failed: " .. tostring(err))
+  local id = nil
+  local pok, parsed = pcall(vim.json.decode, raw)
+  if pok and type(parsed) == "table" then
+    id = parsed.id
+  end
+  write_frames({
+    vim.json.encode({
+      jsonrpc = "2.0",
+      id = id,
+      error = { code = -32603, message = "clankbox bridge error: " .. tostring(err) },
+    }),
+  })
+end
+
+local pending = 0
+
+while true do
+  -- Wake on input/EOF; while async calls are pending, wake at least every
+  -- 50ms to poll for their completions. Idle otherwise: 250ms heartbeats.
+  vim.wait(pending > 0 and 50 or 250, function()
+    return #queue > 0 or eof
+  end, 10)
+
+  while #queue > 0 do
+    local line = table.remove(queue, 1)
+    local rok, res =
+      pcall(vim.rpcrequest, chan, "nvim_exec_lua", [[return require("clankbox").shim_handle(...)]], { sid, line })
+    if rok then
+      write_frames(res.out)
+      pending = res.pending
+    else
+      bridge_error(line, res)
+    end
+  end
+
+  if pending > 0 then
+    local rok, res =
+      pcall(vim.rpcrequest, chan, "nvim_exec_lua", [[return require("clankbox").shim_poll(...)]], { sid })
+    if rok then
+      write_frames(res.out)
+      pending = res.pending
+    else
+      log("poll failed: " .. tostring(res))
+    end
+  end
+
+  -- stdin closed: the spec's shutdown signal, even with calls still pending
+  if eof and #queue == 0 then
+    break
+  end
+end
+
+-- Fire-and-forget: a blocking request here can deadlock against a parent
+-- that is not serving rpc right now (e.g. sitting in jobwait on US).
+pcall(vim.rpcnotify, chan, "nvim_exec_lua", [[require("clankbox").shim_close(...)]], { sid })
+
+-- Open handles (the stdin pipe, the rpc channel) keep the process alive past
+-- the end of the script; close them so `nvim -l` can exit.
+stdin:read_stop()
+stdin:close()
+pcall(vim.fn.chanclose, chan)

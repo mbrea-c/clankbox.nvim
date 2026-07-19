@@ -67,4 +67,64 @@ describe("stdio shim", function()
     assert.equal(0, status)
     mcp._reset()
   end)
+
+  it("serves sync calls while an async call is pending, then delivers it via polling", function()
+    mcp._reset()
+    local finish
+    mcp.register_tool("slow_async", {
+      async = true,
+      handler = function(_args, respond)
+        finish = respond
+      end,
+    })
+    mcp.register_tool("quick", {
+      handler = function()
+        return "quick!"
+      end,
+    })
+
+    local frames = {}
+    local job = start_shim(frames)
+
+    send(job, { jsonrpc = "2.0", id = 1, method = "initialize", params = vim.empty_dict() })
+    vim.wait(5000, function()
+      return #frames >= 1
+    end, 10)
+
+    send(job, {
+      jsonrpc = "2.0",
+      id = 2,
+      method = "tools/call",
+      params = { name = "slow_async", arguments = vim.empty_dict() },
+    })
+    send(job, {
+      jsonrpc = "2.0",
+      id = 3,
+      method = "tools/call",
+      params = { name = "quick", arguments = vim.empty_dict() },
+    })
+
+    -- the sync call must answer while the async one is still open
+    vim.wait(5000, function()
+      return #frames >= 2
+    end, 10)
+    assert.equal(2, #frames)
+    assert.equal(3, frames[2].id)
+    assert.equal("quick!", frames[2].result.content[1].text)
+    assert.is_not_nil(finish)
+
+    -- complete the async call; the shim's poll loop must pick it up
+    finish("finally")
+    vim.wait(5000, function()
+      return #frames >= 3
+    end, 10)
+    assert.equal(3, #frames)
+    assert.equal(2, frames[3].id)
+    assert.equal("finally", frames[3].result.content[1].text)
+
+    vim.fn.chanclose(job, "stdin")
+    local status = vim.fn.jobwait({ job }, 4000)[1]
+    assert.equal(0, status)
+    mcp._reset()
+  end)
 end)

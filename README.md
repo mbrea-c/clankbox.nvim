@@ -14,12 +14,19 @@ its server subprocess:
 
 Launched from inside a `:terminal`, the shim inherits `$NVIM`, connects back
 to the parent nvim over that socket, and relays each newline-delimited
-JSON-RPC frame to `require("clankbox").handle()` via `nvim_exec_lua`. The
-shim contains no protocol logic and no tool definitions; everything runs in
-the user's live nvim. JSON decoding happens in the parent too, so wire edge
-cases live in one place. Stdout carries only MCP messages; logging goes to
-stderr, and a bridge failure is answered with a JSON-RPC -32603 so the
+JSON-RPC frame to `require("clankbox").shim_handle()` via `nvim_exec_lua`.
+The shim contains no protocol logic and no tool definitions; everything runs
+in the user's live nvim. JSON decoding happens in the parent too, so wire
+edge cases live in one place. Stdout carries only MCP messages; logging goes
+to stderr, and a bridge failure is answered with a JSON-RPC -32603 so the
 client is never left hanging on a pending id.
+
+Async tools make responses arrive out of band: nvim refuses to initiate rpc
+toward a server-accepted channel, so the parent queues late responses per
+shim and the shim polls for them (every 50ms, only while calls are pending).
+The shim keeps reading stdin the whole time, so sync calls are served while
+an async call is open, and responses may legally arrive out of order — ids
+disambiguate, per JSON-RPC.
 
 The protocol surface (spec revision 2025-06-18): `initialize`, `ping`,
 `tools/list`, `tools/call`, silent notifications, and the standard error
@@ -42,6 +49,25 @@ require("clankbox").register_tool("my_tool", {
     -- table ({ content = {...}, isError = ..., structuredContent = ... });
     -- raise an error to produce an isError result for the agent
     return "done: " .. args.path
+  end,
+})
+```
+
+A tool that cannot answer synchronously (waiting on a subprocess, a server
+round trip) sets `async = true`; its handler takes `(args, respond)` and must
+call `respond(ret)` exactly once — later is fine, but always from the main
+loop (`vim.schedule` out of uv callbacks). The editor never blocks while the
+response is pending. A throw before responding becomes the tool error; extra
+`respond` calls are ignored.
+
+```lua
+require("clankbox").register_tool("my_slow_tool", {
+  description = "Answers when the work actually finishes.",
+  async = true,
+  handler = function(args, respond)
+    start_something(args, function(result)
+      respond(result)
+    end)
   end,
 })
 ```

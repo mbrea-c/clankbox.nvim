@@ -24,14 +24,18 @@ local SERVER_INFO = {
 ---@class ClankboxTool
 ---@field description? string
 ---@field inputSchema? table JSON Schema; defaults to an empty object schema
----@field handler fun(args: table): (string|table) returns text, or a full MCP result table
+---@field async? boolean handler takes (args, respond) and owes exactly one respond(ret), possibly after returning
+---@field handler fun(args: table, respond?: fun(ret: string|table)): (string|table)? sync: returns text or a full MCP result table; async: delivers through respond
 
 ---@type table<string, ClankboxTool>
 local tools = {}
 
---- Register a tool. The handler receives the decoded `arguments` table and
+--- Register a tool. A sync handler receives the decoded `arguments` table and
 --- returns either a plain string (wrapped as text content) or a complete MCP
 --- result table ({ content = {...}, isError = bool, structuredContent = ... }).
+--- With `async = true` the handler receives (args, respond) instead and must
+--- call respond(ret) exactly once — later is fine, but always from the main
+--- loop (vim.schedule from uv callbacks), never from a fast event context.
 --- Feature plugins call this (directly or via their own register_into) to
 --- contribute tools; re-registering a name replaces the previous def.
 ---@param name string
@@ -42,9 +46,11 @@ function M.register_tool(name, def)
   tools[name] = def
 end
 
--- test hook: the registry is module-persistent; specs restore a clean slate
+-- test hook: registry and shim queues are module-persistent; specs restore a
+-- clean slate
 function M._reset()
   tools = {}
+  M._reset_queues()
 end
 
 -- Built-in tools, keyed by name -> module path. Each module returns a def.
@@ -101,27 +107,30 @@ local function to_tool_result(ok, ret)
 end
 
 -- Method handlers ------------------------------------------------------------
+-- Continuation style: every method calls deliver(result[, proto_err]) instead
+-- of returning, because tools/call on an async tool may deliver AFTER the
+-- handler returns. Sync methods just deliver before returning.
 
 local methods = {}
 
-function methods.initialize(_params)
+function methods.initialize(_params, deliver)
   -- Spec: echo the same protocolVersion if we support it; otherwise return
   -- ours. We only implement one, so always advertise it.
-  return {
+  deliver({
     protocolVersion = PROTOCOL_VERSION,
     capabilities = {
       -- listChanged=false: our tool set is static per session.
       tools = { listChanged = false },
     },
     serverInfo = SERVER_INFO,
-  }
+  })
 end
 
-function methods.ping(_params)
-  return vim.empty_dict()
+function methods.ping(_params, deliver)
+  deliver(vim.empty_dict())
 end
 
-methods["tools/list"] = function(_params)
+methods["tools/list"] = function(_params, deliver)
   local list = {}
   for name, def in pairs(tools) do
     table.insert(list, {
@@ -134,27 +143,63 @@ methods["tools/list"] = function(_params)
   table.sort(list, function(a, b)
     return a.name < b.name
   end)
-  return { tools = list }
+  deliver({ tools = list })
 end
 
-methods["tools/call"] = function(params)
+methods["tools/call"] = function(params, deliver)
   params = params or {}
   local def = tools[params.name]
   if not def then
     -- Unknown tool -> protocol error per spec (-32602 invalid params).
-    return nil, { code = -32602, message = "Unknown tool: " .. tostring(params.name) }
+    deliver(nil, { code = -32602, message = "Unknown tool: " .. tostring(params.name) })
+    return
+  end
+  if def.async then
+    -- The handler owes exactly one respond(ret), now or later. A throw before
+    -- responding becomes the tool error; a throw after responding is dropped
+    -- by handle()'s settle-once guard.
+    local ok, err = pcall(def.handler, params.arguments or {}, function(ret)
+      deliver(to_tool_result(true, ret))
+    end)
+    if not ok then
+      deliver(to_tool_result(false, err))
+    end
+    return
   end
   local ok, ret = pcall(def.handler, params.arguments or {})
-  return to_tool_result(ok, ret)
+  deliver(to_tool_result(ok, ret))
 end
 
 --- Handle one decoded JSON-RPC request from the shim.
---- Returns a decoded response table, or nil for notifications (no reply).
+---
+--- Sync usage (no opts): returns a decoded response table, or nil for
+--- notifications (no reply). Async tools may not have delivered by the time
+--- this returns, so a host that serves async tools must pass opts.respond:
+--- every response is then delivered through it instead of the return value —
+--- possibly synchronously, possibly later; exactly once per request (nil for
+--- notifications), always from the main loop.
 ---@param req table
----@return table|nil
-function M.handle(req)
+---@param opts? { respond?: fun(res: table|nil) }
+---@return table|nil response (sync usage only; nil when opts.respond is given)
+function M.handle(req, opts)
+  local user_respond = opts and opts.respond
+  local sync_result = nil
+  local settled = false
+  local function finish(res)
+    if settled then
+      return
+    end
+    settled = true
+    if user_respond then
+      user_respond(res)
+    else
+      sync_result = res
+    end
+  end
+
   if type(req) ~= "table" or req.jsonrpc ~= "2.0" then
-    return rpc_error(req and req.id, -32600, "Invalid Request")
+    finish(rpc_error(type(req) == "table" and req.id or nil, -32600, "Invalid Request"))
+    return sync_result
   end
 
   local handler = methods[req.method]
@@ -163,23 +208,100 @@ function M.handle(req)
   -- notifications/initialized, notifications/cancelled).
   if req.id == nil then
     if handler then
-      pcall(handler, req.params)
+      pcall(handler, req.params, function() end)
     end
-    return nil
+    finish(nil)
+    return sync_result
   end
 
   if not handler then
-    return rpc_error(req.id, -32601, "Method not found: " .. tostring(req.method))
+    finish(rpc_error(req.id, -32601, "Method not found: " .. tostring(req.method)))
+    return sync_result
   end
 
-  local ok, result, proto_err = pcall(handler, req.params)
+  local function deliver(result, proto_err)
+    if proto_err then
+      finish(rpc_error(req.id, proto_err.code, proto_err.message, proto_err.data))
+    else
+      finish(rpc_result(req.id, result))
+    end
+  end
+
+  local ok, err = pcall(handler, req.params, deliver)
   if not ok then
-    return rpc_error(req.id, -32603, "Internal error: " .. tostring(result))
+    finish(rpc_error(req.id, -32603, "Internal error: " .. tostring(err)))
   end
-  if proto_err then
-    return rpc_error(req.id, proto_err.code, proto_err.message, proto_err.data)
+  return sync_result
+end
+
+-- Shim-facing surface --------------------------------------------------------
+-- Each connected shim owns a response queue keyed by a shim-chosen id, so
+-- several agents' shims on one nvim never share state. shim_handle feeds one
+-- raw frame in; ready response frames come back inline, and while `pending`
+-- async calls exist the shim polls shim_poll for late completions. The JSON
+-- lives here (not in the shim) so wire edge cases are handled in one place.
+
+---@type table<string, { ready: string[], pending: integer }>
+local queues = {}
+
+local function shim_queue(sid)
+  local q = queues[sid]
+  if not q then
+    q = { ready = {}, pending = 0 }
+    queues[sid] = q
   end
-  return rpc_result(req.id, result)
+  return q
+end
+
+--- Handle one raw JSON-RPC frame from a shim's stdin.
+---@param sid string the shim's self-chosen queue id (unique per shim process)
+---@param raw string one newline-delimited frame off the wire
+---@return { out: string[], pending: integer } ready frames + open async calls
+function M.shim_handle(sid, raw)
+  local q = shim_queue(sid)
+  local dok, decoded = pcall(vim.json.decode, raw)
+  if not dok then
+    table.insert(q.ready, vim.json.encode(rpc_error(vim.NIL, -32700, "Parse error")))
+  else
+    local responded, went_async = false, false
+    M.handle(decoded, {
+      respond = function(res)
+        responded = true
+        if went_async then
+          q.pending = q.pending - 1
+        end
+        if res ~= nil then
+          table.insert(q.ready, vim.json.encode(res))
+        end
+      end,
+    })
+    if not responded then
+      went_async = true
+      q.pending = q.pending + 1
+    end
+  end
+  return M.shim_poll(sid)
+end
+
+--- Drain a shim's ready responses (encoded frames, oldest first).
+---@param sid string
+---@return { out: string[], pending: integer }
+function M.shim_poll(sid)
+  local q = shim_queue(sid)
+  local out = q.ready
+  q.ready = {}
+  return { out = out, pending = q.pending }
+end
+
+--- Forget a shim's queue (called on its shutdown); late responds for it are
+--- dropped silently.
+---@param sid string
+function M.shim_close(sid)
+  queues[sid] = nil
+end
+
+function M._reset_queues()
+  queues = {}
 end
 
 return M
