@@ -1,9 +1,15 @@
 -- clankbox stdio shim. Run as: nvim -l shim.lua
 --
--- The MCP client launches this as its server subprocess. It connects to the
--- *parent* nvim over $NVIM (inherited by any process spawned from that nvim's
--- :terminal) and relays each JSON-RPC frame to clankbox.shim_handle() running
--- there. It deliberately contains NO protocol logic and NO tool definitions.
+-- The MCP client launches this as its server subprocess. Two transports back
+-- to the parent nvim, chosen by environment:
+--
+--   $CLANKBOX_SOCKET  broker mode: a pure byte pump to a clankbox.broker
+--                     unix socket (scoped MCP only; sandbox-safe).
+--   $NVIM             legacy mode: relays each JSON-RPC frame to
+--                     clankbox.shim_handle() over nvim's own RPC socket
+--                     (full editor access; trusted clients only).
+--
+-- It deliberately contains NO protocol logic and NO tool definitions.
 --
 -- Async tools mean a response may become ready long after its request frame:
 -- the parent cannot initiate rpc toward a server-accepted channel, so the
@@ -17,6 +23,81 @@
 
 local function log(msg)
   io.stderr:write("[clankbox shim] " .. msg .. "\n")
+end
+
+-- Broker mode: with $CLANKBOX_SOCKET set, the parent nvim runs a
+-- clankbox.broker listener speaking newline-delimited MCP directly, and this
+-- shim degenerates to a pure byte pump (stdin -> socket, socket -> stdout).
+-- No RPC, no polling, no protocol logic — which is the point: this is the
+-- only transport safe to hand a sandboxed agent, because the socket exposes
+-- nothing but the broker's scoped MCP surface (where $NVIM exposes
+-- nvim_exec_lua, i.e. the whole editor).
+local broker_path = vim.env.CLANKBOX_SOCKET
+if broker_path and broker_path ~= "" then
+  local sock = vim.uv.new_pipe(false)
+  local connect_err = nil
+  local connected = false
+  sock:connect(broker_path, function(err)
+    connect_err = err
+    connected = true
+  end)
+  vim.wait(4000, function()
+    return connected
+  end, 10)
+  if not connected or connect_err then
+    log("failed to connect to broker at " .. broker_path .. ": " .. tostring(connect_err or "timeout"))
+    os.exit(1)
+  end
+
+  -- Both directions buffer in uv callbacks and drain on the main loop; the
+  -- byte stream is passed through untouched, so MCP framing survives as-is.
+  local out, sock_eof, stdin_eof = {}, false, false
+  sock:read_start(function(err, chunk)
+    if err or chunk == nil then
+      sock_eof = true
+      return
+    end
+    out[#out + 1] = chunk
+  end)
+  local stdin = vim.uv.new_pipe()
+  stdin:open(0)
+  stdin:read_start(function(err, chunk)
+    if err or chunk == nil then
+      stdin_eof = true
+      return
+    end
+    sock:write(chunk)
+  end)
+
+  local function drain()
+    local n = #out
+    for i = 1, n do
+      io.write(out[i])
+      out[i] = nil
+    end
+    if n > 0 then
+      io.flush()
+    end
+  end
+
+  while true do
+    vim.wait(250, function()
+      return #out > 0 or sock_eof or stdin_eof
+    end, 10)
+    drain()
+    -- stdin closed is the spec's shutdown signal; broker gone means there is
+    -- nothing left to relay either way.
+    if sock_eof or stdin_eof then
+      break
+    end
+  end
+  drain()
+  stdin:read_stop()
+  stdin:close()
+  if not sock:is_closing() then
+    sock:close()
+  end
+  os.exit(0)
 end
 
 local socket = vim.env.NVIM

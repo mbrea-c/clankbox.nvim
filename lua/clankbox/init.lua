@@ -143,6 +143,11 @@ end
 -- of returning, because tools/call on an async tool may deliver AFTER the
 -- handler returns. Sync methods just deliver before returning.
 
+-- Every method receives (params, deliver, ctx). ctx carries the transport's
+-- view of the server — today just `scope`, the tool visibility predicate a
+-- broker listener attaches (see clankbox.broker). The shim path passes none:
+-- a shim client sees the full registry.
+
 local methods = {}
 
 function methods.initialize(_params, deliver)
@@ -162,15 +167,20 @@ function methods.ping(_params, deliver)
   deliver(vim.empty_dict())
 end
 
-methods["tools/list"] = function(_params, deliver)
+methods["tools/list"] = function(_params, deliver, ctx)
+  local scope = ctx and ctx.scope
   local list = {}
   for name, def in pairs(tools) do
+    if scope and not scope(name) then
+      goto continue
+    end
     table.insert(list, {
       name = name,
       description = def.description or "",
       -- inputSchema is REQUIRED by spec; default to an open object schema.
       inputSchema = def.inputSchema or { type = "object", properties = vim.empty_dict() },
     })
+    ::continue::
   end
   table.sort(list, function(a, b)
     return a.name < b.name
@@ -178,10 +188,13 @@ methods["tools/list"] = function(_params, deliver)
   deliver({ tools = list })
 end
 
-methods["tools/call"] = function(params, deliver)
+methods["tools/call"] = function(params, deliver, ctx)
   params = params or {}
+  local scope = ctx and ctx.scope
   local def = tools[params.name]
-  if not def then
+  -- Out-of-scope answers with the SAME error as absent: a scoped client must
+  -- not be able to probe which tools exist beyond its scope.
+  if not def or (scope and not scope(params.name)) then
     -- Unknown tool -> protocol error per spec (-32602 invalid params).
     deliver(nil, { code = -32602, message = "Unknown tool: " .. tostring(params.name) })
     return
@@ -243,6 +256,23 @@ methods["tools/call"] = function(params, deliver)
   continue()
 end
 
+--- Normalize a scope spec into a predicate. nil = unscoped (full registry);
+--- a list of names becomes a set lookup; a function passes through.
+---@param spec? string[]|fun(name: string): boolean
+---@return (fun(name: string): boolean)|nil
+function M.to_scope(spec)
+  if spec == nil or type(spec) == "function" then
+    return spec
+  end
+  local set = {}
+  for _, name in ipairs(spec) do
+    set[name] = true
+  end
+  return function(name)
+    return set[name] == true
+  end
+end
+
 --- Handle one decoded JSON-RPC request from the shim.
 ---
 --- Sync usage (no opts): returns a decoded response table, or nil for
@@ -251,11 +281,16 @@ end
 --- every response is then delivered through it instead of the return value —
 --- possibly synchronously, possibly later; exactly once per request (nil for
 --- notifications), always from the main loop.
+---
+--- opts.scope restricts which tools this request may see or call (see
+--- to_scope). Scoping lives per-request rather than in the registry so one
+--- registry can serve differently-trusted transports at once.
 ---@param req table
----@param opts? { respond?: fun(res: table|nil) }
+---@param opts? { respond?: fun(res: table|nil), scope?: string[]|fun(name: string): boolean }
 ---@return table|nil response (sync usage only; nil when opts.respond is given)
 function M.handle(req, opts)
   local user_respond = opts and opts.respond
+  local ctx = { scope = M.to_scope(opts and opts.scope) }
   local sync_result = nil
   local settled = false
   local function finish(res)
@@ -281,7 +316,7 @@ function M.handle(req, opts)
   -- notifications/initialized, notifications/cancelled).
   if req.id == nil then
     if handler then
-      pcall(handler, req.params, function() end)
+      pcall(handler, req.params, function() end, ctx)
     end
     finish(nil)
     return sync_result
@@ -300,7 +335,7 @@ function M.handle(req, opts)
     end
   end
 
-  local ok, err = pcall(handler, req.params, deliver)
+  local ok, err = pcall(handler, req.params, deliver, ctx)
   if not ok then
     finish(rpc_error(req.id, -32603, "Internal error: " .. tostring(err)))
   end

@@ -32,6 +32,41 @@ The protocol surface (spec revision 2025-06-18): `initialize`, `ping`,
 `tools/list`, `tools/call`, silent notifications, and the standard error
 codes. Tool failures are `isError` results, not protocol errors.
 
+## The broker socket (sandbox-facing transport)
+
+The `$NVIM` path above is for TRUSTED clients only: it is nvim's own RPC
+socket, and anything that can reach it can call `nvim_exec_lua` — full
+editor and host access, no tool registry required. A client you confine
+(a sandboxed coding agent) must never see it.
+
+For that case, `clankbox.broker` serves the registry over a dedicated unix
+socket speaking newline-delimited MCP directly:
+
+```lua
+local listener = require("clankbox.broker").listen({
+  -- visibility scope for every client of this listener: a list of tool
+  -- names or a predicate. Out-of-scope tools are invisible in tools/list
+  -- and answer "Unknown tool" on tools/call — indistinguishable from
+  -- absent. nil = the full registry.
+  tools = { "w_read", "w_write" },
+  -- path = "/custom/place.sock",  -- default: a unique name under stdpath("run")
+})
+listener.path   -- bind-mount THIS into the sandbox, never $NVIM
+listener:close()
+```
+
+Every frame arriving on the socket is treated as untrusted input: it can
+only reach the MCP methods, filtered through the listener's scope (and any
+middleware, which runs regardless of transport). The socket file is created
+`0600`. Multiple listeners with different scopes serve one registry at
+once — the user's own shim keeps seeing everything.
+
+The client side is the same shim in broker mode: with `$CLANKBOX_SOCKET`
+set, `nvim -l shim.lua` becomes a pure byte pump between its stdio and the
+socket — no RPC, no protocol logic, and no `$NVIM` needed. Async responses
+are pushed straight down the connection (the polling described above is a
+limitation of the `$NVIM` path only).
+
 ## Registering tools
 
 The whole provider API is one function:
