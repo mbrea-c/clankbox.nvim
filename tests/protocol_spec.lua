@@ -74,6 +74,36 @@ describe("mcp protocol", function()
     assert.same({}, res.result.tools[2].inputSchema.properties)
   end)
 
+  it("normalizes empty object slots so they encode as {} and not []", function()
+    -- The classic Lua/JSON ambiguity: a plugin writes the natural
+    -- `properties = {}` for its no-argument tool, and it goes on the wire as
+    -- an empty ARRAY — not a valid JSON Schema. A validating client drops the
+    -- tool, and some refuse the whole tools/list with it, so one plugin's
+    -- one-line slip takes every other plugin's tools down too. The host is the
+    -- only place that can catch it for everyone.
+    mcp.register_tool("no_args", {
+      inputSchema = { type = "object", properties = {} },
+      handler = function()
+        return "ok"
+      end,
+    })
+    mcp.register_tool("nested", {
+      inputSchema = {
+        type = "object",
+        properties = { opts = { type = "object", properties = {} } },
+        required = {},
+      },
+      handler = function()
+        return "ok"
+      end,
+    })
+    local res = mcp.handle({ jsonrpc = "2.0", id = 7, method = "tools/list" })
+    local json = vim.json.encode(res.result)
+    assert.is_nil(json:find('"properties":[', 1, true), "an empty properties reached the wire as an array: " .. json)
+    -- `required` really is an array, and must survive as one.
+    assert.truthy(json:find('"required":[]', 1, true), json)
+  end)
+
   it("string returns wrap as text content; other values render with vim.inspect", function()
     mcp.register_tool("echo", {
       handler = function(args)

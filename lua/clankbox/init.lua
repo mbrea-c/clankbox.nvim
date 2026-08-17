@@ -167,6 +167,37 @@ function methods.ping(_params, deliver)
   deliver(vim.empty_dict())
 end
 
+-- Schema slots whose value is a JSON OBJECT keyed by name. Lua cannot tell an
+-- empty table from an empty array, so a tool author writing the natural
+-- `properties = {}` (any no-argument tool) puts `[]` on the wire, and a client
+-- that validates the announced schema drops the tool — or refuses the whole
+-- tools/list, taking every other tool down with it. Since a provider plugin
+-- cannot be relied on to remember vim.empty_dict(), the host normalizes on the
+-- way out. In place and idempotent: swapping an empty table for one that
+-- encodes as {} changes nothing for the plugin that owns it.
+local OBJECT_SLOTS = {
+  properties = true,
+  patternProperties = true,
+  definitions = true,
+  ["$defs"] = true,
+}
+
+local function normalize_schema(node)
+  if type(node) ~= "table" then
+    return node
+  end
+  for k, v in pairs(node) do
+    if type(v) == "table" then
+      if OBJECT_SLOTS[k] and next(v) == nil then
+        node[k] = vim.empty_dict()
+      else
+        normalize_schema(v)
+      end
+    end
+  end
+  return node
+end
+
 methods["tools/list"] = function(_params, deliver, ctx)
   local scope = ctx and ctx.scope
   local list = {}
@@ -178,7 +209,7 @@ methods["tools/list"] = function(_params, deliver, ctx)
       name = name,
       description = def.description or "",
       -- inputSchema is REQUIRED by spec; default to an open object schema.
-      inputSchema = def.inputSchema or { type = "object", properties = vim.empty_dict() },
+      inputSchema = normalize_schema(def.inputSchema) or { type = "object", properties = vim.empty_dict() },
     })
     ::continue::
   end
