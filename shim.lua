@@ -49,6 +49,17 @@ if broker_path and broker_path ~= "" then
     os.exit(1)
   end
 
+  -- Optional transport credential. This fixed preface is not MCP: the broker
+  -- binds the connection before seeing any client-controlled protocol frames.
+  local token = vim.env.CLANKBOX_AUTH_TOKEN
+  if token and token ~= "" then
+    if token:find("[\r\n]") then
+      log("invalid broker credential")
+      os.exit(1)
+    end
+    sock:write("CLANKBOX_AUTH " .. token .. "\n")
+  end
+
   -- Both directions buffer in uv callbacks and drain on the main loop; the
   -- byte stream is passed through untouched, so MCP framing survives as-is.
   local out, sock_eof, stdin_eof = {}, false, false

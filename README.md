@@ -49,6 +49,7 @@ local listener = require("clankbox.broker").listen({
   -- and answer "Unknown tool" on tools/call — indistinguishable from
   -- absent. nil = the full registry.
   tools = { "w_read", "w_write" },
+  -- authenticate = function(token) return my_live_callers[token] end,
   -- path = "/custom/place.sock",  -- default: a unique name under stdpath("run")
 })
 listener.path   -- bind-mount THIS into the sandbox, never $NVIM
@@ -66,6 +67,22 @@ set, `nvim -l shim.lua` becomes a pure byte pump between its stdio and the
 socket — no RPC, no protocol logic, and no `$NVIM` needed. Async responses
 are pushed straight down the connection (the polling described above is a
 limitation of the `$NVIM` path only).
+
+A listener can additionally require a host-issued capability with
+`authenticate = function(token) return caller_or_nil end`. The shim reads
+`CLANKBOX_AUTH_TOKEN` from its environment and sends a fixed transport preface
+before relaying MCP bytes. Missing, forged or revoked credentials fail closed
+before protocol dispatch; authentication is rechecked on each incoming frame.
+The token is not an MCP argument or client-provided `_meta` field.
+
+The returned caller object appears as `ctx.caller` in middleware and handlers,
+including asynchronous calls. The host defines its contents and revocation
+policy. Hosts should recheck validity before delayed effects or disclosures.
+Multiple session capabilities can share one registry/listener without adding
+MCP server processes. This is routing isolation, not protection against a
+provider process that can read all its sessions' credentials. Keep capabilities
+out of logs and tool results. Without an authenticator, the existing trusted
+broker behavior is unchanged.
 
 ## Registering tools
 
@@ -89,7 +106,7 @@ require("clankbox").register_tool("my_tool", {
 ```
 
 A tool that cannot answer synchronously (waiting on a subprocess, a server
-round trip) sets `async = true`; its handler takes `(args, respond)` and must
+round trip) sets `async = true`; its handler takes `(args, respond, ctx)` and must
 call `respond(ret)` exactly once — later is fine, but always from the main
 loop (`vim.schedule` out of uv callbacks). The editor never blocks while the
 response is pending. A throw before responding becomes the tool error; extra
@@ -143,7 +160,11 @@ exactly one of them:
 - `respond(ret)` answers now; the handler never runs. Same return shape as a
   tool handler, so either text or a full MCP result table.
 
-`ctx` is `{ name, args, def }`. Rewriting `ctx.args` in place is honoured:
+`ctx` is `{ name, args, def, caller? }`. Sync handlers receive `(args, ctx)`;
+async handlers receive `(args, respond, ctx)`. The caller comes only from
+trusted `handle(request, { caller = ... })` options or broker authentication,
+never request arguments or metadata. Handlers that omit the extra argument
+remain compatible. Rewriting `ctx.args` in place is honoured:
 the handler sees the rewritten table, so a middleware can redact or clamp
 arguments rather than only allowing or refusing.
 

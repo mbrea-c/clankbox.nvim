@@ -21,7 +21,7 @@
 
 local core = require("clankbox")
 
-local M = {}
+local M = { supports_call_context = true }
 
 local uv = vim.uv or vim.loop
 
@@ -36,6 +36,9 @@ Listener.__index = Listener
 --- late async completions) go straight back over the connection; by then the
 --- client may be gone, so writes are guarded rather than assumed.
 local function serve(conn, line)
+  if conn.rejected or conn.pipe:is_closing() then
+    return
+  end
   local function respond(res)
     if res == nil then -- notification: nothing to write
       return
@@ -43,14 +46,37 @@ local function serve(conn, line)
     if conn.pipe:is_closing() then
       return -- late completion for a departed client: drop silently
     end
-    conn.pipe:write(vim.json.encode(res) .. "\n")
+    conn.pipe:write(vim.json.encode(res) .. "\n", function()
+      if conn.rejected and not conn.pipe:is_closing() then
+        conn.pipe:close()
+      end
+    end)
+  end
+  if conn.authenticate then
+    if not conn.credential then
+      conn.credential = line:match("^CLANKBOX_AUTH ([^\r\n]+)$")
+    end
+    local ok, caller = false, nil
+    if conn.credential then
+      ok, caller = pcall(conn.authenticate, conn.credential)
+    end
+    if not ok or type(caller) ~= "table" then
+      conn.rejected = true
+      respond({ jsonrpc = "2.0", id = vim.NIL, error = { code = -32001, message = "Authentication failed" } })
+      return
+    end
+    conn.caller = caller
+    if not conn.authenticated then
+      conn.authenticated = true
+      return -- transport preface, not an MCP message
+    end
   end
   local dok, decoded = pcall(vim.json.decode, line)
   if not dok then
     respond({ jsonrpc = "2.0", id = vim.NIL, error = { code = -32700, message = "Parse error" } })
     return
   end
-  core.handle(decoded, { respond = respond, scope = conn.scope })
+  core.handle(decoded, { respond = respond, scope = conn.scope, caller = conn.caller })
 end
 
 local function close_conn(listener, conn)
@@ -68,7 +94,9 @@ end
 --- opts.tools: visibility scope for every client of this listener — a list
 ---   of tool names or a predicate (see clankbox.to_scope). nil = the full
 ---   registry; an agent-facing listener should always pass one.
----@param opts? { path?: string, tools?: string[]|fun(name: string): boolean }
+--- opts.authenticate: host callback mapping a transport credential to caller context.
+---   nil preserves trusted legacy behavior; failures reject before protocol dispatch.
+---@param opts? { path?: string, tools?: string[]|fun(name: string): boolean, authenticate?: fun(token: string): table|nil }
 ---@return ClankboxListener
 function M.listen(opts)
   opts = opts or {}
@@ -95,7 +123,7 @@ function M.listen(opts)
     end
     local pipe = uv.new_pipe(false)
     server:accept(pipe)
-    local conn = { pipe = pipe, scope = scope, partial = "" }
+    local conn = { pipe = pipe, scope = scope, partial = "", authenticate = opts.authenticate }
     self._conns[conn] = true
     pipe:read_start(function(rerr, chunk)
       if rerr or chunk == nil then

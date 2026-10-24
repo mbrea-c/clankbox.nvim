@@ -24,7 +24,7 @@ local SERVER_INFO = {
 ---@class ClankboxTool
 ---@field description? string
 ---@field inputSchema? table JSON Schema; defaults to an empty object schema
----@field async? boolean handler takes (args, respond) and owes exactly one respond(ret), possibly after returning
+---@field async? boolean handler takes (args, respond, ctx) and owes exactly one respond(ret), possibly after returning
 ---@field handler fun(args: table, respond?: fun(ret: string|table)): (string|table)? sync: returns text or a full MCP result table; async: delivers through respond
 
 ---@type table<string, ClankboxTool>
@@ -64,7 +64,7 @@ end
 --- Register a tool. A sync handler receives the decoded `arguments` table and
 --- returns either a plain string (wrapped as text content) or a complete MCP
 --- result table ({ content = {...}, isError = bool, structuredContent = ... }).
---- With `async = true` the handler receives (args, respond) instead and must
+--- With `async = true` the handler receives (args, respond, ctx) instead and must
 --- call respond(ret) exactly once — later is fine, but always from the main
 --- loop (vim.schedule from uv callbacks), never from a fast event context.
 --- Feature plugins call this (directly or via their own register_into) to
@@ -251,7 +251,7 @@ methods["tools/call"] = function(params, deliver, ctx)
   end
 
   --- @type ClankboxCallCtx
-  local ctx = { name = params.name, args = params.arguments or {}, def = def }
+  local ctx = { name = params.name, args = params.arguments or {}, def = def, caller = ctx and ctx.caller }
 
   -- Innermost link: the tool itself. Reads ctx.args rather than the original
   -- params so a middleware's rewrite actually reaches the handler.
@@ -259,13 +259,13 @@ methods["tools/call"] = function(params, deliver, ctx)
     if def.async then
       -- The handler owes exactly one respond(ret), now or later. A throw
       -- before responding becomes the tool error.
-      local ok, err = pcall(def.handler, ctx.args, respond)
+      local ok, err = pcall(def.handler, ctx.args, respond, ctx)
       if not ok then
         fail(err)
       end
       return
     end
-    local ok, ret = pcall(def.handler, ctx.args)
+    local ok, ret = pcall(def.handler, ctx.args, ctx)
     if ok then
       respond(ret)
     else
@@ -321,7 +321,7 @@ end
 ---@return table|nil response (sync usage only; nil when opts.respond is given)
 function M.handle(req, opts)
   local user_respond = opts and opts.respond
-  local ctx = { scope = M.to_scope(opts and opts.scope) }
+  local ctx = { scope = M.to_scope(opts and opts.scope), caller = opts and opts.caller }
   local sync_result = nil
   local settled = false
   local function finish(res)

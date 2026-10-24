@@ -63,6 +63,115 @@ describe("broker", function()
     mcp._reset()
   end)
 
+  it("binds authenticated callers independently of arguments and retains async context", function()
+    local callers, pending = { a = { session = "A" }, b = { session = "B" } }, {}
+    mcp.register_tool("identity", {
+      async = true,
+      handler = function(args, respond, ctx)
+        pending[ctx.caller.session] = function()
+          respond(ctx.caller.session .. ":" .. args.claim)
+        end
+      end,
+    })
+    local listener = broker.listen({
+      authenticate = function(token)
+        return callers[token]
+      end,
+    })
+    local af, bf = {}, {}
+    local a, b = connect(listener.path, af), connect(listener.path, bf)
+    send(a, "CLANKBOX_AUTH a")
+    send(b, "CLANKBOX_AUTH b")
+    local frame = {
+      jsonrpc = "2.0",
+      id = 1,
+      method = "tools/call",
+      params = { name = "identity", arguments = { claim = "B", caller = { session = "B" } } },
+    }
+    send(a, frame)
+    send(b, frame)
+    vim.wait(2000, function()
+      return pending.A and pending.B
+    end, 10)
+    assert.is_not_nil(pending.A)
+    assert.is_not_nil(pending.B)
+    pending.B()
+    pending.A()
+    wait_frames(af, 1)
+    wait_frames(bf, 1)
+    assert.equal("A:B", af[1].result.content[1].text)
+    assert.equal("B:B", bf[1].result.content[1].text)
+    a:close()
+    b:close()
+    listener:close()
+  end)
+
+  it("fails closed for missing, forged and revoked transport credentials", function()
+    local calls, valid = 0, true
+    mcp.register_tool("sensitive", {
+      handler = function()
+        calls = calls + 1
+        return "secret"
+      end,
+    })
+    local listener = broker.listen({
+      authenticate = function(token)
+        if valid and token == "valid" then
+          return { session = "A" }
+        end
+      end,
+    })
+    local frame = {
+      jsonrpc = "2.0",
+      id = 1,
+      method = "tools/call",
+      params = { name = "sensitive", arguments = { token = "valid" } },
+    }
+    for _, auth in ipairs({ "", "CLANKBOX_AUTH forged" }) do
+      local frames = {}
+      local sock = connect(listener.path, frames)
+      if auth ~= "" then
+        send(sock, auth)
+      end
+      send(sock, frame)
+      wait_frames(frames, 1)
+      assert.equal(-32001, frames[1].error.code)
+      assert.equal(0, calls)
+      sock:close()
+    end
+    local frames = {}
+    local sock = connect(listener.path, frames)
+    send(sock, "CLANKBOX_AUTH valid")
+    send(sock, frame)
+    wait_frames(frames, 1)
+    assert.equal(1, calls)
+    valid = false
+    send(sock, frame)
+    wait_frames(frames, 2)
+    assert.equal(-32001, frames[2].error.code)
+    assert.equal(1, calls)
+    sock:close()
+    listener:close()
+  end)
+
+  it("requires a transport preface even if an authenticator accepts nil", function()
+    local checked = false
+    local listener = broker.listen({
+      authenticate = function()
+        checked = true
+        return { session = "A" }
+      end,
+    })
+    local frames = {}
+    local sock = connect(listener.path, frames)
+    send(sock, { jsonrpc = "2.0", id = 1, method = "initialize", params = vim.empty_dict() })
+    wait_frames(frames, 1)
+    assert.equal(-32001, frames[1].error.code)
+    assert.is_false(checked)
+    sock:close()
+    listener:close()
+  end)
+
   it("serves initialize and tool calls over its own socket", function()
     mcp.register_tool("probe", {
       handler = function(args)
@@ -107,24 +216,30 @@ describe("broker", function()
 
     -- calling out of scope answers EXACTLY like a tool that does not exist:
     -- a scoped client must not be able to probe the wider registry
-    send(
-      sock,
-      { jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "private_tool", arguments = vim.empty_dict() } }
-    )
-    send(
-      sock,
-      { jsonrpc = "2.0", id = 3, method = "tools/call", params = { name = "no_such_tool", arguments = vim.empty_dict() } }
-    )
+    send(sock, {
+      jsonrpc = "2.0",
+      id = 2,
+      method = "tools/call",
+      params = { name = "private_tool", arguments = vim.empty_dict() },
+    })
+    send(sock, {
+      jsonrpc = "2.0",
+      id = 3,
+      method = "tools/call",
+      params = { name = "no_such_tool", arguments = vim.empty_dict() },
+    })
     wait_frames(frames, 3)
     assert.equal(-32602, frames[2].error.code)
     assert.equal(-32602, frames[3].error.code)
     assert.equal("Unknown tool: private_tool", frames[2].error.message)
 
     -- in-scope still works
-    send(
-      sock,
-      { jsonrpc = "2.0", id = 4, method = "tools/call", params = { name = "public_tool", arguments = vim.empty_dict() } }
-    )
+    send(sock, {
+      jsonrpc = "2.0",
+      id = 4,
+      method = "tools/call",
+      params = { name = "public_tool", arguments = vim.empty_dict() },
+    })
     wait_frames(frames, 4)
     assert.equal("public", frames[4].result.content[1].text)
 
@@ -153,7 +268,10 @@ describe("broker", function()
       sock,
       { jsonrpc = "2.0", id = 1, method = "tools/call", params = { name = "slow_async", arguments = vim.empty_dict() } }
     )
-    send(sock, { jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "quick", arguments = vim.empty_dict() } })
+    send(
+      sock,
+      { jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "quick", arguments = vim.empty_dict() } }
+    )
 
     -- the sync call answers while the async one is open
     wait_frames(frames, 1)
@@ -184,7 +302,10 @@ describe("broker", function()
     wait_frames(frames, 1)
     assert.equal(-32700, frames[1].error.code)
 
-    send(sock, { jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "probe", arguments = vim.empty_dict() } })
+    send(
+      sock,
+      { jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "probe", arguments = vim.empty_dict() } }
+    )
     wait_frames(frames, 2)
     assert.equal("ok", frames[2].result.content[1].text)
 
@@ -250,13 +371,20 @@ describe("broker", function()
         finish = respond
       end,
     })
-    local listener = broker.listen({ tools = { "shim_probe", "slow_async" } })
+    local listener = broker.listen({
+      tools = { "shim_probe", "slow_async" },
+      authenticate = function(token)
+        if token == "shim-credential" then
+          return { session = "shim-session" }
+        end
+      end,
+    })
 
     local frames, partial = {}, ""
     local job = vim.fn.jobstart({ vim.v.progpath, "-l", "shim.lua" }, {
       -- CLANKBOX_SOCKET only: broker mode must never need $NVIM. An empty
       -- NVIM proves the byte pump does not fall back to the rpc path.
-      env = { CLANKBOX_SOCKET = listener.path, NVIM = "" },
+      env = { CLANKBOX_SOCKET = listener.path, CLANKBOX_AUTH_TOKEN = "shim-credential", NVIM = "" },
       on_stdout = function(_, data)
         data[1] = partial .. data[1]
         partial = table.remove(data)
@@ -280,7 +408,12 @@ describe("broker", function()
     assert.equal("probe:7", frames[2].result.content[1].text)
 
     -- async completion arrives as a push through the pump
-    jsend({ jsonrpc = "2.0", id = 3, method = "tools/call", params = { name = "slow_async", arguments = vim.empty_dict() } })
+    jsend({
+      jsonrpc = "2.0",
+      id = 3,
+      method = "tools/call",
+      params = { name = "slow_async", arguments = vim.empty_dict() },
+    })
     vim.wait(5000, function()
       return finish ~= nil
     end, 10)
